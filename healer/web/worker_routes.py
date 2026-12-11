@@ -37,16 +37,17 @@ class MolportShardTask(EnumerationTask):
 
 def _run(job_id: str, job_type: str, params: dict[str, Any]) -> None:
     job = job_store.get(job_id)
-    if job is None or job["status"] == "CANCELLED":
+    if job is None or job["status"] in job_store.TERMINAL:
         return
-    job_store.update(job_id, status="STARTED")
+    if not job_store.update(job_id, status="STARTED"):
+        return
     try:
         raw_results = run_molecule_enumeration(**params) if job_type == "molecule" else run_site_enumeration(**params)
         display, complete = format_enumeration_results(raw_results, job_type)
-        job_store.update(job_id, status="SUCCESS", result={"display": display, "complete": complete})
     except Exception:
         job_store.update(job_id, status="FAILURE")
         raise
+    job_store.publish_result(job_id, {"display": display, "complete": complete})
 
 
 @router.post("/enumerate/{job_type}")
@@ -64,10 +65,12 @@ async def enumerate_task(job_type: str, request: EnumerationTask):
 @router.post("/molport-shard")
 async def molport_shard_task(request: MolportShardTask):
     job = job_store.get(request.job_id)
-    if job is None or job["status"] in {"CANCELLED", "FAILURE", "SUCCESS"}:
+    if job is None or job["status"] in job_store.TERMINAL:
         return {"job_id": request.job_id, "status": "ignored"}
+    candidates = None
     try:
-        candidates = run_molport_shard_selection(request.params, request.shard_name)
+        if request.shard_id not in job.get("shard_results", {}):
+            candidates = run_molport_shard_selection(request.params, request.shard_name)
     except Exception as exc:
         logger.exception(
             "Molport shard selection failed: job=%s shard=%s shard_name=%s",
@@ -88,8 +91,7 @@ async def molport_shard_task(request: MolportShardTask):
         try:
             create_molport_merge_task(request.job_id, request.params)
         except TaskSubmissionError as exc:
-            # A Cloud Tasks retry of this shard will reclaim and enqueue it.
-            job_store.update(request.job_id, merge_claimed=False, phase="SCANNING")
+            # The retried shard will see that every result is already recorded.
             raise HTTPException(status_code=500, detail="Unable to queue Molport merge") from exc
     return {"job_id": request.job_id, "shard_id": request.shard_id, "status": "complete"}
 
@@ -97,22 +99,20 @@ async def molport_shard_task(request: MolportShardTask):
 @router.post("/molport-merge")
 async def molport_merge_task(request: EnumerationTask):
     job = job_store.get(request.job_id)
-    if job is None or job["status"] == "CANCELLED":
-        return {"job_id": request.job_id, "status": "ignored"}
-    if job["status"] == "FAILURE":
+    if job is None or job["status"] in job_store.TERMINAL:
         return {"job_id": request.job_id, "status": "ignored"}
     try:
         if len(job.get("completed_shards", [])) != job.get("total_shards", 0):
             raise ValueError("Molport merge arrived before all shard results")
-        job_store.update(request.job_id, status="STARTED", phase="MERGING")
-        shard_results = [job["shard_results"][shard_id] for shard_id in sorted(job["shard_results"])]
+        refs = job["shard_results"]
+        shard_results = [job_store.load_result(refs[shard_id]) for shard_id in sorted(refs)]
         raw_results = run_molport_merge(request.params, shard_results)
         display, complete = format_enumeration_results(raw_results, "molecule")
-        job_store.update(
-            request.job_id, status="SUCCESS", phase="COMPLETE", result={"display": display, "complete": complete}
-        )
-        logger.warning("Molport merge worker memory peak: job=%s peak_rss_mib=%.1f", request.job_id, _peak_rss_mib())
+    except job_store.JobStoreUnavailableError:
+        raise
     except Exception as exc:
         job_store.update(request.job_id, status="FAILURE", phase="FAILED")
         raise HTTPException(status_code=500, detail="Molport result merge failed") from exc
+    job_store.publish_result(request.job_id, {"display": display, "complete": complete}, phase="COMPLETE")
+    logger.info("Molport merge completed: job=%s peak_rss_mib=%.1f", request.job_id, _peak_rss_mib())
     return {"job_id": request.job_id, "status": "complete"}

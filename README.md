@@ -209,7 +209,7 @@ HEALER includes a web UI for interactive use.
 ### Local Mode (Simple)
 
 ```bash
-# Start the server (no Redis needed)
+# Start the server (no cloud services needed)
 healer-ui
 ```
 
@@ -222,7 +222,7 @@ For deployments with multiple users, use Cloud Tasks and a request-driven Cloud 
 ```bash
 Set `HEALER_SERVER_MODE=true` and configure the Cloud Tasks environment variables.
 The API queues work in Cloud Tasks, which invokes the authenticated worker service
-on demand; Redis retains job state and results.
+on demand; Firestore stores job state and Cloud Storage holds results.
 ```
 
 See [web_client/README.md](web_client/README.md) for development setup.

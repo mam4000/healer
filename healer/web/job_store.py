@@ -1,132 +1,176 @@
-"""Shared Redis job state used by the API and request-driven worker."""
+"""Firestore job state and immutable Cloud Storage results."""
 import json
 import os
-from typing import Any, Optional
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
-from redis import Redis
-from redis.exceptions import RedisError, WatchError
+from google.api_core.exceptions import GoogleAPIError, PreconditionFailed
+from google.cloud import firestore, storage
 
-REDIS_URL = os.environ.get("HEALER_REDIS_URL", "redis://localhost:6379/0")
 RESULT_TTL_SECONDS = int(os.environ.get("HEALER_RESULT_TTL_SECONDS", "7200"))
-KEY_PREFIX = "healer:job:"
+TERMINAL = frozenset({"CANCELLED", "FAILURE", "SUCCESS"})
 
 
 class JobStoreUnavailableError(RuntimeError):
     pass
 
 
-def _client() -> Redis:
-    return Redis.from_url(REDIS_URL, decode_responses=True)
+@lru_cache
+def _db():
+    return firestore.Client(
+        project=os.environ["HEALER_GCP_PROJECT"],
+        database=os.environ.get("HEALER_FIRESTORE_DATABASE", "healer-jobs"),
+    )
 
 
-def _key(job_id: str) -> str:
-    return f"{KEY_PREFIX}{job_id}"
+@lru_cache
+def _bucket():
+    return storage.Client(project=os.environ["HEALER_GCP_PROJECT"]).bucket(
+        os.environ["HEALER_RESULTS_BUCKET"]
+    )
 
 
-def create(job_id: str, task_name: str, owner: str) -> None:
+def _ref(job_id):
+    return _db().collection("healer_jobs").document(job_id)
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _live(snapshot):
+    job = snapshot.to_dict()
+    return job if job and job["expires_at"] > _now() else None
+
+
+def _refresh(job):
+    job["expires_at"] = _now() + timedelta(seconds=RESULT_TTL_SECONDS)
+
+
+def _create(job_id, job):
+    _refresh(job)
     try:
-        _client().set(_key(job_id), json.dumps({"status": "PENDING", "task_name": task_name, "owner": owner}), ex=RESULT_TTL_SECONDS)
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
+        _ref(job_id).create(job)
+    except GoogleAPIError as exc:
+        raise JobStoreUnavailableError("Unable to create job") from exc
 
 
-def create_fanout(
-    job_id: str, shard_tasks: dict[str, str], merge_task_name: str, params: dict[str, Any], owner: str
-) -> None:
-    """Create the parent state for a bounded Molport fan-out job."""
-    job = {
+def create(job_id, task_name, owner):
+    _create(job_id, {"status": "PENDING", "task_name": task_name, "owner": owner})
+
+
+def create_fanout(job_id, shard_tasks, merge_task_name, params, owner):
+    _create(job_id, {
         "status": "PENDING",
         "phase": "SCANNING",
+        "owner": owner,
         "task_names": shard_tasks,
         "merge_task_name": merge_task_name,
-        # Retain the already server-limited request for safe task recovery
-        # during the same two-hour result lifetime.
-        "params": params,
+        "params_json": json.dumps(params),
         "total_shards": len(shard_tasks),
         "completed_shards": [],
         "shard_results": {},
-        "merge_claimed": False,
-        "owner": owner,
-    }
+    })
+
+
+def get(job_id):
     try:
-        _client().set(_key(job_id), json.dumps(job), ex=RESULT_TTL_SECONDS)
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
+        return _live(_ref(job_id).get())
+    except GoogleAPIError as exc:
+        raise JobStoreUnavailableError("Unable to read job") from exc
 
 
-def get(job_id: str) -> Optional[dict[str, Any]]:
-    try:
-        raw = _client().get(_key(job_id))
-        return json.loads(raw) if raw else None
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
+def _mutate(job_id, change):
+    ref = _ref(job_id)
 
-
-def update(job_id: str, **changes: Any) -> None:
-    job = get(job_id)
-    if job is None:
-        return
-    job.update(changes)
-    try:
-        _client().set(_key(job_id), json.dumps(job), ex=RESULT_TTL_SECONDS)
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
-
-
-def _mutate(job_id: str, mutate: Any) -> Any:
-    """Atomically update one JSON job document and return a mutation result."""
-    client = _client()
-    try:
-        while True:
-            with client.pipeline() as pipe:
-                try:
-                    pipe.watch(_key(job_id))
-                    raw = pipe.get(_key(job_id))
-                    if raw is None:
-                        return None
-                    job = json.loads(raw)
-                    result = mutate(job)
-                    pipe.multi()
-                    pipe.set(_key(job_id), json.dumps(job), ex=RESULT_TTL_SECONDS)
-                    pipe.execute()
-                    return result
-                except WatchError:
-                    continue
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
-
-
-def record_shard_success(job_id: str, shard_id: str, result: Any) -> bool:
-    """Save a partial result and claim the merge task once all shards finish.
-
-    Returns true only to the request that must enqueue the merge task.
-    """
-    def mutate(job: dict[str, Any]) -> bool:
-        if job.get("status") in {"CANCELLED", "FAILURE", "SUCCESS"}:
+    @firestore.transactional
+    def apply(tx):
+        job = _live(ref.get(transaction=tx))
+        if not job or job["status"] in TERMINAL:
             return False
-        job["status"] = "STARTED"
-        job["phase"] = "SCANNING"
-        job.setdefault("shard_results", {})[shard_id] = result
-        completed = set(job.setdefault("completed_shards", []))
-        completed.add(shard_id)
-        job["completed_shards"] = sorted(completed)
-        if len(completed) == job.get("total_shards", 0) and not job.get("merge_claimed"):
-            job["merge_claimed"] = True
-            job["phase"] = "MERGING"
-            return True
-        return False
-    return bool(_mutate(job_id, mutate))
+        changed, result = change(job)
+        if changed:
+            _refresh(job)
+            tx.set(ref, job)
+        return result
 
-
-def record_shard_failure(job_id: str, shard_id: str) -> None:
-    def mutate(job: dict[str, Any]) -> None:
-        if job.get("status") != "CANCELLED":
-            job.update(status="FAILURE", phase="FAILED", failed_shard=shard_id)
-    _mutate(job_id, mutate)
-
-
-def delete(job_id: str) -> None:
     try:
-        _client().delete(_key(job_id))
-    except RedisError as exc:
-        raise JobStoreUnavailableError("The job store is temporarily unavailable") from exc
+        return apply(_db().transaction())
+    except (GoogleAPIError, ValueError) as exc:
+        # The transaction decorator wraps exhausted contention retries in ValueError.
+        if isinstance(exc, ValueError) and not isinstance(exc.__cause__, GoogleAPIError):
+            raise
+        raise JobStoreUnavailableError("Unable to update job") from exc
+
+
+def update(job_id, **changes):
+    def change(job):
+        job.update(changes)
+        return True, True
+
+    return _mutate(job_id, change)
+
+
+def _upload(job_id, filename, value):
+    name = f"jobs/{job_id}/{filename}"
+    try:
+        blob = _bucket().blob(name)
+        try:
+            blob.upload_from_string(
+                json.dumps(value), content_type="application/json", if_generation_match=0,
+            )
+        except PreconditionFailed:
+            # A previous attempt uploaded the object before its Firestore write.
+            blob.reload()
+        return {"name": name, "generation": str(blob.generation)}
+    except GoogleAPIError as exc:
+        raise JobStoreUnavailableError("Unable to upload job results") from exc
+
+
+def load_result(ref):
+    try:
+        blob = _bucket().blob(ref["name"], generation=int(ref["generation"]))
+        return json.loads(blob.download_as_bytes())
+    except (GoogleAPIError, ValueError) as exc:
+        raise JobStoreUnavailableError("Unable to read job results") from exc
+
+
+def publish_result(job_id, result, **fields):
+    job = get(job_id)
+    if not job or job["status"] in TERMINAL:
+        return False
+    ref = _upload(job_id, "result.json", result)
+    return update(job_id, status="SUCCESS", result_ref=ref, **fields)
+
+
+def record_shard_success(job_id, shard_id, result):
+    job = get(job_id)
+    if not job or job["status"] in TERMINAL or shard_id not in job["task_names"]:
+        return False
+    ref = None
+    if shard_id not in job["shard_results"]:
+        ref = _upload(job_id, f"shards/{shard_id}.json", result)
+
+    def change(current):
+        refs = current["shard_results"]
+        if shard_id in refs:
+            return False, len(refs) == current["total_shards"]
+        refs[shard_id] = ref
+        ready = len(refs) == current["total_shards"]
+        current.update(
+            status="STARTED", phase="MERGING" if ready else "SCANNING",
+            completed_shards=sorted(refs),
+        )
+        return True, ready
+
+    return _mutate(job_id, change)
+
+
+def record_shard_failure(job_id, shard_id):
+    def change(job):
+        if shard_id in job["shard_results"]:
+            return False, False
+        job.update(status="FAILURE", phase="FAILED", failed_shard=shard_id)
+        return True, True
+
+    return _mutate(job_id, change)

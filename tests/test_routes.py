@@ -1,5 +1,5 @@
 """
-API route tests using FastAPI's TestClient (no server, no Redis/Celery needed).
+API route tests using FastAPI's TestClient (no running server or cloud services needed).
 
 All tests run in LOCAL mode: HEALER_SERVER_MODE is not set / set to 'false',
 so jobs run synchronously and results are available immediately after the POST.
@@ -271,3 +271,20 @@ def test_molport_submission_fans_out_one_task_per_shard(monkeypatch, tmp_path):
     assert captured["parent"][1]["0"].endswith("/0")
     assert captured["parent"][3]["max_bbs_per_frag"] == 2
     assert response.job_id == captured["parent"][0]
+
+
+def test_pending_and_batch_status_do_not_fetch_result_objects(client, monkeypatch):
+    monkeypatch.setattr(routes, "USE_CELERY", True)
+    jobs = {
+        "pending": {"owner": "standalone:local", "status": "PENDING"},
+        "done": {"owner": "standalone:local", "status": "SUCCESS", "result_ref": {}},
+    }
+    monkeypatch.setattr(routes.job_store, "get", jobs.get)
+
+    def unexpected_read(*_):
+        pytest.fail("Status-only requests must not fetch Cloud Storage objects")
+
+    monkeypatch.setattr(routes.job_store, "load_result", unexpected_read)
+    assert client.get("/api/jobs/pending").json()["status"] == "PENDING"
+    response = client.post("/api/jobs/batch-status", json={"job_ids": ["pending", "done"]})
+    assert [job["status"] for job in response.json()["jobs"]] == ["PENDING", "SUCCESS"]

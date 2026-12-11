@@ -58,3 +58,16 @@ def test_merge_keeps_global_top_k_with_deterministic_ties(monkeypatch):
 
     assert [item["smiles"] for item in captured["candidates"][0]] == ["CO", "C"]
     assert result == [{"Product": "CC"}]
+
+
+def test_standard_task_publishes_once(monkeypatch):
+    published = []
+    monkeypatch.setattr(worker_routes.job_store, "get", lambda _: {"status": "PENDING"})
+    monkeypatch.setattr(worker_routes.job_store, "update", lambda *_, **__: True)
+    monkeypatch.setattr(worker_routes, "run_molecule_enumeration", lambda **_: [])
+    monkeypatch.setattr(worker_routes, "format_enumeration_results", lambda *_: ([], []))
+    monkeypatch.setattr(worker_routes.job_store, "publish_result", lambda *args: published.append(args))
+
+    request = worker_routes.EnumerationTask(job_id="job-1", params={})
+    assert asyncio.run(worker_routes.enumerate_task("molecule", request))["status"] == "complete"
+    assert published == [("job-1", {"display": [], "complete": []})]
