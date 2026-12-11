@@ -1,5 +1,8 @@
 import abc
+import heapq
+import hashlib
 import logging
+import time
 from pathlib import Path
 from typing import List, Union, Dict, Tuple, Any, Optional, Iterator, Iterable
 from itertools import chain, islice
@@ -19,7 +22,7 @@ from healer.application.optimizers import BaseStagewiseOptimizer, BaseSequenceOp
 from healer.domain.building_block import BuildingBlock
 from healer.domain.reaction_template import ReactionTemplate21
 from healer.domain.enumeration_record import EnumerationRecord
-from healer.domain.bb_repository import BBRepository, get_repository
+from healer.domain.bb_repository import BBRepository, ShardedBBRepository, get_repository
 import healer.utils.utils as utils
 
 
@@ -130,8 +133,10 @@ class _BaseHEALER(abc.ABC):
 
         # Optional shuffling (creates a shuffled index, not a copy)
         self._bb_shuffle_indices: Optional[np.ndarray] = None
-        if shuffle_bb_order:
+        if shuffle_bb_order and not isinstance(self._bb_repo, ShardedBBRepository):
             self._bb_shuffle_indices = np.random.permutation(len(self._bb_repo))
+        elif shuffle_bb_order:
+            logger.warning("shuffle_bb_order is ignored for streaming building-block sources")
 
         # Fingerprint generator
         self._fp_generator = get_fingerprint_generator()
@@ -593,9 +598,7 @@ class _BaseHEALER(abc.ABC):
                     r.reaction_names[i] if i < len(r.reaction_names) else ""
                 )
             for i in range(max_bb):
-                row[f"URL{i+1}"] = (
-                    r.bbs[i].get_parsed_prop('URL') if i < len(r.bbs) else ""
-                )
+                row[f"URL{i+1}"] = r.bbs[i].get_url() if i < len(r.bbs) else ""
             row = {**row, **r.props}  # Add any additional properties
             rows.append(row)
 
@@ -622,7 +625,7 @@ class _BaseHEALER(abc.ABC):
             profile_df.rename(columns={'smiles': 'Product'}, inplace=True)
             df = df.merge(profile_df, how='left', on='Product', validate='m:1')
 
-        df.insert(0, "ID", [f"HEAL_{i:06d}" for i in df.index])
+        df.insert(0, "ID", [f"{i:06d}" for i in df.index])
         if as_dict:
             return df.to_dict(orient="records")
         return df
@@ -668,6 +671,7 @@ class SiteHEALER(_BaseHEALER):
                 'Chiral': (0, 5), # number of chiral centers
             },
             struct_rules: list[str]=[],
+            max_bbs: int = 10,
             verbose: int=1,
     ):
         '''
@@ -685,6 +689,7 @@ class SiteHEALER(_BaseHEALER):
         super().__init__(bb_source, reaction_tags, bb_repository, shuffle_bb_order, verbose)
         self.rules = rules
         self.struct_rules = struct_rules
+        self.max_bbs = max_bbs
     
     def set_rules(self, **kwargs):
         '''
@@ -754,6 +759,35 @@ class SiteHEALER(_BaseHEALER):
 
     def _process_building_blocks(self) -> None:
         '''Filter building blocks based on the rules and structure-based rules.'''
+        if isinstance(self._bb_repo, ShardedBBRepository):
+            if self.max_bbs <= 0:
+                raise ValueError("Streaming building-block sources require max_bbs to be positive")
+            # Keep a deterministic, bounded sample across all shards.  A site
+            # search has no similarity score to rank by, so a stable hash avoids
+            # favouring the first file in catalog order.
+            selected: List[Tuple[str, BuildingBlock]] = []
+            for bb in self._bb_repo.iter_bbs_for_reactions(self.reactions):
+                try:
+                    if not (self._check_rules(bb) and self._check_struct_rules(bb)):
+                        continue
+                    rank = hashlib.sha256(bb.get_smiles().encode()).hexdigest()
+                    if len(selected) < self.max_bbs:
+                        selected.append((rank, bb))
+                    else:
+                        worst_idx = max(range(len(selected)), key=lambda i: selected[i][0])
+                        if rank < selected[worst_idx][0]:
+                            selected[worst_idx] = (rank, bb)
+                finally:
+                    bb.evict()
+            filtered_bbs = [bb for _, bb in sorted(selected)]
+            self._compositions = [
+                CompositionWithBBs(
+                    comp=comp,
+                    fragment_bbs=([BuildingBlock(comp.fragments[0])], filtered_bbs),
+                ) for comp in self._compositions
+            ]
+            return
+
         bb_mols = self.bb_mols
         filtered_bbs = []
         for bb in bb_mols:
@@ -951,17 +985,19 @@ class MoleculeHEALER(_BaseHEALER):
         '''
             Return a loggable string representation of the compositions.
         '''
+        if not self._compositions:
+            return 'No compositions found.'
         if isinstance(self._compositions[0], CompositionPath):
             return '\n'.join(
                 f'Composition {i+1} fragments: {[Chem.MolToSmiles(frag) for frag in comp.fragments]}'
                 for i, comp in enumerate(self._compositions)
-            ) if self._compositions else 'No compositions found.'
+            )
         
         elif isinstance(self._compositions[0], CompositionWithBBs):
             return '\n'.join(
                 f'Composition {i+1} fragments: {[Chem.MolToSmiles(frag) for frag in comp.comp.fragments]}'
                 for i, comp in enumerate(self._compositions)
-            ) if self._compositions else 'No compositions found.'
+            )
         
         else:
             raise TypeError(
@@ -975,6 +1011,10 @@ class MoleculeHEALER(_BaseHEALER):
             to the query molecule and the number of building blocks per composition 
             if given.
         '''
+        if isinstance(self._bb_repo, ShardedBBRepository):
+            self._process_sharded_building_blocks(bb_chunk_size)
+            return
+
         bb_mols = self.bb_mols
         bb_sizes = np.array([bb.num_heavy_atoms for bb in bb_mols])
         bb_fps = [bb.fingerprint for bb in bb_mols]
@@ -1018,6 +1058,243 @@ class MoleculeHEALER(_BaseHEALER):
                 ))
             for comp, comp_mask in zip(orig_comps, masks_per_comp)
         ]
+
+    def _process_sharded_building_blocks(self, bb_chunk_size: int=1000) -> None:
+        """Keep global top-k candidates while streaming Molport SDF shards.
+
+        This intentionally requires a positive ``max_bbs_per_frag``: an
+        unbounded threshold result would again put the entire catalog in memory.
+        The web service enforces a positive value for shared requests.
+        """
+        if self.max_bbs_per_frag <= 0:
+            raise ValueError(
+                "Streaming building-block sources require max_bbs_per_frag to be positive"
+            )
+
+        frag_lists = [path.fragments for path in self._compositions]
+        offsets = np.concatenate(([0], np.cumsum([len(frag_list) for frag_list in frag_lists])))
+        frags = [frag for frag_list in frag_lists for frag in frag_list]
+        if not frags:
+            return
+        frag_sizes = np.array([frag.GetNumHeavyAtoms() for frag in frags])[:, None]
+        frag_fps = self._get_fingerprints(frags)
+        # Entries include a sequence number, so tied scores never compare BBs.
+        heaps: List[List[Tuple[float, int, BuildingBlock]]] = [[] for _ in frags]
+        sequence = 0
+
+        for batch in _chunked(self._bb_repo.iter_bbs_for_reactions(self.reactions), bb_chunk_size):
+            batch_sizes = np.array([bb.num_heavy_atoms for bb in batch])
+            for bb in batch:
+                bb.fingerprint = self._fp_generator.GetFingerprint(bb.mol)
+            batch_fps = [bb.fingerprint for bb in batch]
+            delta = batch_sizes[None, :] - frag_sizes
+            weights = 1 - np.clip(delta, 0, None) / batch_sizes[None, :]
+            scores = weights * utils.get_batch_tversky_sims(frag_fps, batch_fps)
+
+            for frag_idx, row in enumerate(scores):
+                heap = heaps[frag_idx]
+                for bb_idx, score in enumerate(row):
+                    entry = (float(score), sequence, batch[bb_idx])
+                    sequence += 1
+                    if len(heap) < self.max_bbs_per_frag:
+                        heapq.heappush(heap, entry)
+                    elif score > heap[0][0]:
+                        heapq.heapreplace(heap, entry)
+            # Only retained candidates keep a lazily reconstructable molecule.
+            retained_ids = {id(entry[2]) for heap in heaps for entry in heap}
+            for bb in batch:
+                if id(bb) not in retained_ids:
+                    bb.evict()
+
+        selected_per_fragment = [
+            [entry[2] for entry in sorted(heap, key=lambda entry: entry[0], reverse=True)]
+            for heap in heaps
+        ]
+        original_comps = self._compositions
+        self._compositions = [
+            CompositionWithBBs(
+                comp=comp,
+                fragment_bbs=tuple(selected_per_fragment[offsets[i]:offsets[i + 1]]),
+            )
+            for i, comp in enumerate(original_comps)
+        ]
+
+    @staticmethod
+    def _serialise_candidate(score: float, bb: BuildingBlock) -> Dict[str, Any]:
+        """Return the small, JSON-safe representation used between shard tasks."""
+        return {"score": float(score), "smiles": bb.get_smiles(), "props": bb.props}
+
+    @staticmethod
+    def _deserialise_candidate(candidate: Dict[str, Any]) -> BuildingBlock:
+        mol = Chem.MolFromSmiles(candidate["smiles"])
+        if mol is None:
+            raise ValueError("Invalid building-block SMILES in shard result")
+        bb = BuildingBlock(mol)
+        for name, value in candidate.get("props", {}).items():
+            bb.SetProp(name, value)
+        return bb
+
+    @staticmethod
+    def _top_unique_index_rows(index, rows: np.ndarray, scores: np.ndarray, limit: int) -> List[Tuple[float, int, str]]:
+        """Return the exact, deterministic top-k distinct-SMILES index rows.
+
+        Numeric selection keeps the hot path in NumPy.  SMILES are read only
+        for a small over-sampled frontier; ties at the final score are expanded
+        so ordering remains identical to the previous exhaustive Python loop.
+        """
+        if not len(rows) or limit <= 0:
+            return []
+        frontier_size = min(len(rows), max(limit * 4, 256))
+        while True:
+            positions = np.argpartition(-scores, frontier_size - 1)[:frontier_size]
+            frontier_rows = rows[positions]
+            frontier_scores = scores[positions]
+            order = np.lexsort((frontier_rows, index.smiles[frontier_rows], -frontier_scores))
+            unique_count = len({str(index.smiles[int(row)]) for row in frontier_rows[order]})
+            if unique_count >= limit or frontier_size == len(rows):
+                break
+            frontier_size = min(len(rows), frontier_size * 2)
+
+        # Scores at the boundary may have been excluded by argpartition.  They
+        # must be included to apply the existing score-then-SMILES tie break.
+        seen: set[str] = set()
+        provisional = []
+        for position in order:
+            row = int(frontier_rows[position])
+            smiles = str(index.smiles[row])
+            if smiles not in seen:
+                seen.add(smiles)
+                provisional.append((float(frontier_scores[position]), row, smiles))
+                if len(provisional) == limit:
+                    break
+        cutoff = provisional[-1][0]
+        positions = np.flatnonzero(scores >= cutoff)
+        candidate_rows = rows[positions]
+        candidate_scores = scores[positions]
+        order = np.lexsort((candidate_rows, index.smiles[candidate_rows], -candidate_scores))
+        selected: List[Tuple[float, int, str]] = []
+        seen.clear()
+        for position in order:
+            row = int(candidate_rows[position])
+            smiles = str(index.smiles[row])
+            if smiles not in seen:
+                seen.add(smiles)
+                selected.append((float(candidate_scores[position]), row, smiles))
+                if len(selected) == limit:
+                    break
+        return selected
+
+    def select_molport_shard_candidates(self, shard_name: str, bb_chunk_size: int = 1000) -> List[List[Dict[str, Any]]]:
+        """Select deterministic local top-k candidates for one Molport shard.
+
+        The global top-k is contained in the union of every shard's local
+        top-k.  This is the bounded intermediate representation used by the
+        request-driven fan-out workers.
+        """
+        if not isinstance(self._bb_repo, ShardedBBRepository):
+            raise ValueError("Shard selection is only available for Molport")
+        if self.max_bbs_per_frag <= 0:
+            raise ValueError("Streaming building-block sources require max_bbs_per_frag to be positive")
+
+        self._process_query_mol()
+        fragments = [frag for path in self._compositions for frag in path.fragments]
+        if not fragments:
+            return []
+        frag_sizes = np.array([frag.GetNumHeavyAtoms() for frag in fragments])[:, None]
+        frag_fps = self._get_fingerprints(fragments)
+        shard_paths = [path for path in self._bb_repo.shard_paths() if path.name == shard_name]
+        if not shard_paths:
+            raise ValueError(f"Unknown Molport shard: {shard_name}")
+        index = self._bb_repo.open_index(shard_paths[0])
+        if index is not None:
+            started = time.perf_counter()
+            rows = index.eligible_rows(reaction.name for reaction in self.reactions)
+            selected_rows = [
+                self._top_unique_index_rows(
+                    index, rows, index.score_row(query_fp, float(frag_sizes[fragment_index, 0]), rows),
+                    self.max_bbs_per_frag,
+                )
+                for fragment_index, query_fp in enumerate(frag_fps)
+            ]
+            logger.warning(
+                "Molport index selection completed: shard=%s eligible=%d elapsed_seconds=%.3f",
+                shard_name, len(rows), time.perf_counter() - started,
+            )
+            return [
+                [self._serialise_candidate(score, index.building_block(row)) for score, row, _ in pool]
+                for pool in selected_rows
+            ]
+
+        selected: List[List[Tuple[float, BuildingBlock]]] = [[] for _ in fragments]
+
+        for batch in _chunked(
+            self._bb_repo.iter_bbs_for_reactions(self.reactions, shard_name=shard_name),
+            bb_chunk_size,
+        ):
+            batch_sizes = np.array([bb.num_heavy_atoms for bb in batch])
+            for bb in batch:
+                bb.fingerprint = self._fp_generator.GetFingerprint(bb.mol)
+            delta = batch_sizes[None, :] - frag_sizes
+            weights = 1 - np.clip(delta, 0, None) / batch_sizes[None, :]
+            scores = weights * utils.get_batch_tversky_sims(frag_fps, [bb.fingerprint for bb in batch])
+            for fragment_index, row in enumerate(scores):
+                pool = selected[fragment_index]
+                by_smiles = {candidate.get_smiles(): index for index, (_, candidate) in enumerate(pool)}
+                for bb_index, score in enumerate(row):
+                    bb = batch[bb_index]
+                    score_value = float(score)
+                    existing = by_smiles.get(bb.get_smiles())
+                    if existing is not None:
+                        if score_value > pool[existing][0]:
+                            pool[existing] = (score_value, bb)
+                        continue
+                    pool.append((score_value, bb))
+                    pool.sort(key=lambda item: (-item[0], item[1].get_smiles()))
+                    if len(pool) > self.max_bbs_per_frag:
+                        _, evicted = pool.pop()
+                        evicted.evict()
+                    by_smiles = {candidate.get_smiles(): index for index, (_, candidate) in enumerate(pool)}
+            retained_ids = {id(candidate) for pool in selected for _, candidate in pool}
+            for bb in batch:
+                if id(bb) not in retained_ids:
+                    bb.evict()
+
+        return [
+            [self._serialise_candidate(score, bb) for score, bb in pool]
+            for pool in selected
+        ]
+
+    def enumerate_from_molport_candidates(
+        self,
+        candidates_per_fragment: List[List[Dict[str, Any]]],
+        max_evals_per_comp: Optional[int] = None,
+        max_products_per_comp: Optional[int] = None,
+        max_total_products: Optional[int] = None,
+    ) -> None:
+        """Enumerate after fan-out has already selected global Molport top-k."""
+        self._process_query_mol()
+        original_comps = self._compositions
+        total_fragments = sum(len(comp.fragments) for comp in original_comps)
+        if len(candidates_per_fragment) != total_fragments:
+            raise ValueError("Shard results do not match the generated compositions")
+        offset = 0
+        self._compositions = []
+        for comp in original_comps:
+            count = len(comp.fragments)
+            self._compositions.append(
+                CompositionWithBBs(
+                    comp=comp,
+                    fragment_bbs=tuple(
+                        [self._deserialise_candidate(candidate) for candidate in candidates]
+                        for candidates in candidates_per_fragment[offset:offset + count]
+                    ),
+                )
+            )
+            offset += count
+        self.enumerated_molecules = [EnumerationRecord(product=self.query_mol, bbs=[], reaction_names=[], props={})]
+        self.enumerated_molecules += self._enumerate_base(
+            max_evals_per_comp, max_products_per_comp, max_total_products
+        )
 
 
 class FragmentHEALER(MoleculeHEALER):
@@ -1099,4 +1376,3 @@ class FragmentHEALER(MoleculeHEALER):
         )
 
         logger.debug("Generated %d composition(s):\n%s", len(self._compositions), self._composition_prints())
-

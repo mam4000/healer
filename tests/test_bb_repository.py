@@ -11,6 +11,7 @@ from healer.domain.bb_repository import (
     resolve_bb_path,
     get_repository,
     BBRepository,
+    ShardedBBRepository,
 )
 
 
@@ -93,11 +94,61 @@ def test_repository_loads_building_blocks(test_bb_repository: BBRepository):
     assert len(test_bb_repository) > 0
 
 
+def test_building_block_uses_molport_url_when_standard_url_is_absent():
+    """Molport stores supplier links under PUBCHEM_EXT_SUBSTANCE_URL."""
+    from rdkit import Chem
+    from healer.domain.building_block import BuildingBlock
+
+    mol = Chem.MolFromSmiles("CCN")
+    mol.SetProp("PUBCHEM_EXT_SUBSTANCE_URL", "https://www.molport.com/shop/compound/Molport-000-002-223")
+
+    assert BuildingBlock(mol).get_url() == "https://www.molport.com/shop/compound/Molport-000-002-223"
+
+
+def test_building_block_prefers_standard_url():
+    from rdkit import Chem
+    from healer.domain.building_block import BuildingBlock
+
+    mol = Chem.MolFromSmiles("CCN")
+    mol.SetProp("URL", "https://example.com/standard")
+    mol.SetProp("PUBCHEM_EXT_SUBSTANCE_URL", "https://www.molport.com/shop/compound/Molport-000-002-223")
+
+    assert BuildingBlock(mol).get_url() == "https://example.com/standard"
+
+
 def test_repository_cache_returns_same_object(test_bb_path: str):
     """Calling get_repository twice with the same path returns the same cached object."""
     repo1 = get_repository(test_bb_path)
     repo2 = get_repository(test_bb_path)
     assert repo1 is repo2
+
+
+def test_sharded_repository_streams_one_processed_sdf_at_a_time(tmp_path, caplog):
+    """The sharded repository filters while iterating and never needs load()."""
+    from rdkit import Chem
+
+    shard = tmp_path / "part_processed.sdf"
+    writer = Chem.SDWriter(str(shard))
+    compatible = Chem.MolFromSmiles("CCN")
+    compatible.SetProp("rxn_annotations", '{"wanted": []}')
+    incompatible = Chem.MolFromSmiles("CCO")
+    incompatible.SetProp("rxn_annotations", '{"other": []}')
+    writer.write(compatible)
+    writer.write(incompatible)
+    writer.close()
+
+    class Reaction:
+        name = "wanted"
+
+    repo = ShardedBBRepository(str(tmp_path))
+    bbs = list(repo.iter_bbs_for_reactions([Reaction()]))
+    assert repo.is_loaded
+    assert repo.loaded_count == 0
+    assert len(bbs) == 1
+    assert bbs[0].get_smiles() == "CCN"
+    assert "Molport shard 1/1 started" in caplog.text
+    assert "Molport shard 1/1 completed" in caplog.text
+    assert "scanned=2, compatible=1" in caplog.text
 
 
 def test_repository_get_bbs_for_all_reactions(test_bb_repository: BBRepository):

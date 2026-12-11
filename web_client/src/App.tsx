@@ -35,7 +35,7 @@ function App() {
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const [results, setResults] = useState<EnumerationResult[]>([]);
   const [isMultiFragment, setIsMultiFragment] = useState(false);
-  const [serverMode, setServerMode] = useState<'celery' | 'local'>('local');
+  const [serverMode, setServerMode] = useState<'tasks' | 'local'>('local');
   
   const [molRefData, setMolRefData] = useState<MolReferenceData | null>(null);
   const [showIndices, setShowIndices] = useState(true);
@@ -260,8 +260,8 @@ function App() {
           </Text>
 
           <Text size="xs" c="dimmed">
-            <strong>Privacy:</strong> This server does not collect or store your query molecules or generated results. 
-            All processing is performed in-memory or via temporary job queues.
+            <strong>Privacy:</strong> The hosted service stores job inputs and results temporarily to run jobs and deliver results.
+            Healer expires access after two hours of inactivity, and automatic cleanup removes the stored data later.
           </Text>
 
           <Group gap="xs" mt="xs">

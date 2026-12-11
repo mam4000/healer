@@ -15,6 +15,7 @@ from rdkit.Chem import SDMolSupplier
 from healer.domain.building_block import BuildingBlock
 from healer.domain.reaction_template import ReactionTemplate21
 from healer.utils.fingerprints import get_fingerprint_generator
+from healer.domain.molport_index import MolportShardIndex
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 _HEALER_PKG = Path(__file__).parent.parent
 _DATA_DIR = _HEALER_PKG / "data"
 _BB_DIR = Path(os.getenv("HEALER_DATA_DIR", str(_DATA_DIR / "buildingblocks")))
+MOLPORT_FULL_SOURCE = "molport_full"
+_MOLPORT_SUBDIR = "Molport_Full_Database"
 
 # Named short-keys → subdirectory patterns, resolved against _BB_DIR.
 # Keeping this here so the CLI (which calls resolve_bb_path directly) also
@@ -49,6 +52,12 @@ def resolve_bb_path(bb_source: str) -> str:
         Raises:
             FileNotFoundError: If no file matches the pattern.
     """
+    if bb_source == MOLPORT_FULL_SOURCE:
+        shard_dir = _BB_DIR / _MOLPORT_SUBDIR
+        if not any(shard_dir.glob("*_processed.sdf")):
+            raise FileNotFoundError(f"No processed Molport shards found in {shard_dir}")
+        return MOLPORT_FULL_SOURCE
+
     pattern = _build_bb_paths().get(bb_source, bb_source)
     p = Path(pattern)
 
@@ -272,12 +281,115 @@ class BBRepository:
         self._supplier = SDMolSupplier(self.source_path, sanitize=True)
 
 
+@dataclass
+class ShardedBBRepository:
+    """A read-through repository for a catalog stored as processed SDF shards.
+
+    Unlike :class:`BBRepository`, this class never indexes or retains the whole
+    catalog.  Each call opens one SDF shard at a time and yields compatible
+    building blocks.  Consumers must keep their own bounded result set.
+    """
+
+    source_dir: str
+
+    @property
+    def is_loaded(self) -> bool:
+        # There is deliberately no eager load for a sharded catalog.
+        return True
+
+    @property
+    def total_count(self) -> int:
+        return 0
+
+    @property
+    def loaded_count(self) -> int:
+        return 0
+
+    def __len__(self) -> int:
+        return 0
+
+    def load(self, show_progress: bool = True) -> "ShardedBBRepository":
+        return self
+
+    def shard_paths(self) -> List[Path]:
+        return sorted(Path(self.source_dir).glob("*_processed.sdf"))
+
+    def open_index(self, shard_path: Path) -> Optional[MolportShardIndex]:
+        """Open a compatible persistent index, or return ``None`` for SDF fallback."""
+        reactions_file = _DATA_DIR / "reactions" / "reactions.json"
+        try:
+            index = MolportShardIndex.open(shard_path, reactions_file)
+        except (OSError, ValueError) as exc:
+            logger.warning("Molport index fallback for %s: %s", shard_path.name, exc)
+            return None
+        logger.info("Molport index loaded for %s (%d records)", shard_path.name, index.manifest["record_count"])
+        return index
+
+    def iter_bbs_for_reactions(
+        self, reactions: List[ReactionTemplate21], shard_name: Optional[str] = None
+    ) -> Iterator[BuildingBlock]:
+        """Yield compatible blocks from all shards, or one named shard.
+
+        ``shard_name`` is deliberately a basename rather than an arbitrary
+        path: Cloud Tasks payloads are untrusted input and must not choose a
+        file outside the mounted Molport catalog.
+        """
+        reaction_names = {reaction.name for reaction in reactions}
+        shard_paths = self.shard_paths()
+        if shard_name is not None:
+            shard_paths = [path for path in shard_paths if path.name == shard_name]
+            if not shard_paths:
+                raise ValueError(f"Unknown Molport shard: {shard_name}")
+        for shard_number, shard_path in enumerate(shard_paths, start=1):
+            # Use WARNING intentionally: the Cloud Run service currently keeps
+            # application warnings without enabling verbose module logging.
+            logger.warning(
+                "Molport shard %d/%d started: %s",
+                shard_number,
+                len(shard_paths),
+                shard_path.name,
+            )
+            scanned = 0
+            compatible = 0
+            completed = False
+            supplier = SDMolSupplier(str(shard_path), sanitize=True)
+            try:
+                for mol in supplier:
+                    if mol is None:
+                        continue
+                    scanned += 1
+                    bb = BuildingBlock(mol)
+                    annotations = bb.get_parsed_prop("rxn_annotations")
+                    if isinstance(annotations, dict) and reaction_names.intersection(annotations):
+                        compatible += 1
+                        yield bb
+                completed = True
+            finally:
+                state = "completed" if completed else "stopped"
+                logger.warning(
+                    "Molport shard %d/%d %s: %s (scanned=%d, compatible=%d)",
+                    shard_number,
+                    len(shard_paths),
+                    state,
+                    shard_path.name,
+                    scanned,
+                    compatible,
+                )
+
+    def get_bbs_for_reactions(
+        self, reactions: List[ReactionTemplate21]
+    ) -> List[BuildingBlock]:
+        raise RuntimeError(
+            "Molport is a streaming source. Use iter_bbs_for_reactions() and retain a bounded result set."
+        )
+
+
 ##### Module-Level Cache for Session-Wide Sharing #####
 
-_REPOSITORY_CACHE: Dict[str, BBRepository] = {}
+_REPOSITORY_CACHE: Dict[str, Any] = {}
 
 
-def get_repository(bb_source: str) -> BBRepository:
+def get_repository(bb_source: str) -> Any:
     """
         Get or create a BBRepository for the given source.
         
@@ -292,6 +404,12 @@ def get_repository(bb_source: str) -> BBRepository:
             A BBRepository instance (possibly cached).
     """
     resolved_path = resolve_bb_path(bb_source)
+
+    if resolved_path == MOLPORT_FULL_SOURCE:
+        source_dir = str(_BB_DIR / _MOLPORT_SUBDIR)
+        if resolved_path not in _REPOSITORY_CACHE:
+            _REPOSITORY_CACHE[resolved_path] = ShardedBBRepository(source_dir=source_dir)
+        return _REPOSITORY_CACHE[resolved_path]
     
     if resolved_path not in _REPOSITORY_CACHE:
         _REPOSITORY_CACHE[resolved_path] = BBRepository(source_path=resolved_path)
@@ -307,4 +425,3 @@ def clear_repository_cache() -> None:
         to free memory.
     """
     _REPOSITORY_CACHE.clear()
-
