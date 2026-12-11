@@ -260,8 +260,8 @@ function App() {
           </Text>
 
           <Text size="xs" c="dimmed">
-            <strong>Privacy:</strong> This server does not collect or store your query molecules or generated results. 
-            All processing is performed in-memory or via temporary job queues.
+            <strong>Privacy:</strong> The hosted service stores job inputs and results temporarily to run jobs and deliver results.
+            Healer expires access after two hours of inactivity, and automatic cleanup removes the stored data later.
           </Text>
 
           <Group gap="xs" mt="xs">

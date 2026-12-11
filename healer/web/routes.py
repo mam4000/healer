@@ -2,7 +2,7 @@
     FastAPI routes for HEALER web application.
     
     Supports two modes:
-    - Local mode (default): Jobs run synchronously, no Redis/Celery needed
+    - Local mode (default): Jobs run synchronously, no cloud services needed
     - Server mode: Jobs run through Cloud Tasks to on-demand Cloud Run workers
     
     Set HEALER_SERVER_MODE=true to enable server mode.
@@ -242,6 +242,13 @@ async def submit_site_batch(request: BatchSiteRequest):
     return BatchJobSubmitResponse(job_ids=job_ids, status="submitted")
 
 
+def _job_result(job: dict[str, Any]):
+    try:
+        return job_store.load_result(job["result_ref"])
+    except job_store.JobStoreUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="The job store is temporarily unavailable") from exc
+
+
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
 async def get_job_status(job_id: str):
     if USE_CELERY:
@@ -260,7 +267,7 @@ async def get_job_status(job_id: str):
             phase=job.get("phase"),
         )
         if job["status"] == "SUCCESS":
-            response.result = JobResult(**job["result"])
+            response.result = JobResult(**_job_result(job))
         elif job["status"] == "FAILURE":
             response.error = "The job failed. Please try again later."
         return response
@@ -322,13 +329,20 @@ async def cancel_job(job_id: str):
                 task_names.append(job["task_name"])
             if job.get("merge_task_name"):
                 task_names.append(job["merge_task_name"])
+            if job["status"] != "CANCELLED" and not job_store.update(job_id, status="CANCELLED"):
+                current = job_store.get(job_id)
+                if current is None:
+                    raise HTTPException(status_code=404, detail="Job not found")
+                if current["status"] != "CANCELLED":
+                    raise HTTPException(status_code=409, detail="Job already finished")
             for task_name in task_names:
-                delete_task(task_name)
-            job_store.update(job_id, status="CANCELLED")
+                try:
+                    delete_task(task_name)
+                except TaskSubmissionError:
+                    logger.warning("Unable to remove cancelled task %s", task_name, exc_info=True)
             return {"job_id": job_id, "status": "cancelled"}
-        except TaskSubmissionError as e:
-            print(f"Failed to cancel job {job_id}: {e}")
-            raise HTTPException(status_code=500, detail="Failed to cancel job")
+        except job_store.JobStoreUnavailableError as exc:
+            raise HTTPException(status_code=503, detail="The job store is temporarily unavailable") from exc
     else:
         # Local mode - can't really cancel synchronous jobs
         # But we can mark it as cancelled if it exists
@@ -363,13 +377,16 @@ async def get_available_building_blocks():
 @router.get("/jobs/{job_id}/download")
 async def download_job_results(job_id: str):
     if USE_CELERY:
-        job = job_store.get(job_id)
+        try:
+            job = job_store.get(job_id)
+        except job_store.JobStoreUnavailableError as exc:
+            raise HTTPException(status_code=503, detail="The job store is temporarily unavailable") from exc
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         _require_job_owner(job)
         if job["status"] != 'SUCCESS':
             raise HTTPException(status_code=400, detail="Job not completed or failed")
-        results = job["result"].get('complete', [])
+        results = _job_result(job).get('complete', [])
     else:
         if job_id not in _local_jobs:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -377,7 +394,7 @@ async def download_job_results(job_id: str):
         _require_job_owner(job)
         if job["status"] != "SUCCESS":
             raise HTTPException(status_code=400, detail="Job not completed or failed")
-        results = job["result"].get('complete', [])
+        results = _job_result(job).get('complete', [])
     
     if not results:
         raise HTTPException(status_code=404, detail="No results found")
